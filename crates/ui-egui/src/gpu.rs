@@ -564,6 +564,12 @@ fn gpu_composite_refusal(backend: wgpu::Backend, device_type: wgpu::DeviceType, 
 
 /// `activity`: preview work (overviews, shelf warmup, the preview device) starts only while it is clear
 pub(crate) fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context, activity: Arc<crate::user_activity::UserActivity>) -> Result<GpuLink, String> {
+    // Only devices that can register a pipeline cache need the shared wgpu resource namespace
+    #[cfg(not(target_arch = "wasm32"))]
+    if rs.device.features().contains(wgpu::Features::PIPELINE_CACHE) && !texturecraft_render::headless::use_window_instance(&rs.instance) {
+        return Err(crate::i18n::tr("The viewport and background GPU devices belong to different graphics instances.").into());
+    }
+
     let reset = Arc::new(AtomicBool::new(false));
     let recreated = Arc::new(Mutex::new(BTreeMap::new()));
     let reports = Arc::new(Mutex::new(GpuReports::default()));
@@ -1892,17 +1898,14 @@ impl CallbackTrait for ViewCallback {
                     gpu.renderer.upload_aux(device, queue, texture_set, *extent, bytes);
                 }
             }
-            if let Some((high, id)) = &sync.bake_high
-                && let Err(error) = gpu.renderer.set_bake_high(device, queue, high.as_deref(), *id)
-            {
+            let high = sync.bake_high.as_ref().map_or(Ok(()), |(high, id)| gpu.renderer.set_bake_high(device, queue, high.as_deref(), *id));
+            let reach = sync.bake_high_missed.as_ref().map_or(Ok(()), |(id, missed)| gpu.renderer.set_bake_high_missed(queue, *id, missed));
+            if let Err(error) = high.and(reach) {
                 let mut reports = gpu.reports.lock().unwrap_or_else(PoisonError::into_inner);
                 if reports.errors.len() < MAX_GPU_ERRORS && !reports.errors.contains(&error) {
                     reports.errors.push(error);
                 }
                 gpu.ctx.request_repaint();
-            }
-            if let Some((id, missed)) = &sync.bake_high_missed {
-                gpu.renderer.set_bake_high_missed(queue, *id, missed);
             }
             if let Some(count) = sync.bake_cage_count {
                 gpu.renderer.truncate_bake_cages(count);
